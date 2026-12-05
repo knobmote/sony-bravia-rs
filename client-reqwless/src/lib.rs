@@ -13,6 +13,7 @@ use reqwless::client::HttpConnection;
 use reqwless::headers::ContentType;
 use reqwless::request::Request;
 use reqwless::request::RequestBuilder;
+use reqwless::response::BodyReader;
 
 use sony_bravia_api as api;
 use sony_bravia_client as protocol;
@@ -55,8 +56,36 @@ impl Client {
     ) -> Result<C::Response, Error> {
         let pending = self.protocol.prepare(command)?;
         let io = connect.await.map_err(Error::Io)?;
-        exchange(io, &pending, host, psk).await
+        exchange(io, &pending, host, psk, false).await?.result
     }
+
+    /// Send one command on an established connection and report whether it can be reused.
+    ///
+    /// Reuse requires a fully consumed, self-delimited HTTP/1.1 response that
+    /// allows persistence. The caller owns the deadline and must discard the
+    /// stream on cancellation, an outer error, or when `reusable` is false.
+    ///
+    /// # Errors
+    /// Uses the same request and response limits as [`Self::execute`].
+    pub async fn execute_reusable<C: api::SonyBraviaTvCommand, I: Read + Write>(
+        &mut self,
+        command: C,
+        io: I,
+        host: &str,
+        psk: Option<&str>,
+    ) -> Result<Exchange<C::Response>, Error> {
+        let pending = self.protocol.prepare(command)?;
+        exchange(io, &pending, host, psk, true).await
+    }
+}
+
+/// Outcome of a complete HTTP exchange, including any error reported by the TV.
+#[derive(Debug)]
+pub struct Exchange<T> {
+    /// Decoded response to the command.
+    pub result: Result<T, Error>,
+    /// Whether HTTP framing permits another request on this stream.
+    pub reusable: bool,
 }
 
 /// Error from preparing a command, performing HTTP, or decoding a response.
@@ -93,12 +122,45 @@ fn header_error(error: reqwless::Error) -> Error {
     }
 }
 
+// reqwless parses the status line but doesn't expose the HTTP version.
+struct StatusPrefix<'a, I> {
+    io: I,
+    prefix: &'a mut [u8],
+}
+
+impl<I: embedded_io_async::ErrorType> embedded_io_async::ErrorType for StatusPrefix<'_, I> {
+    type Error = I::Error;
+}
+
+impl<I: Read> Read for StatusPrefix<'_, I> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        let read = self.io.read(buf).await?;
+        let captured = read.min(self.prefix.len());
+        let prefix = core::mem::take(&mut self.prefix);
+        let (head, rest) = prefix.split_at_mut(captured);
+        head.copy_from_slice(&buf[..captured]);
+        self.prefix = rest;
+        Ok(read)
+    }
+}
+
+impl<I: Write> Write for StatusPrefix<'_, I> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        self.io.write(buf).await
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        self.io.flush().await
+    }
+}
+
 async fn exchange<C: api::SonyBraviaTvCommand, I: Read + Write>(
     io: I,
     pending: &protocol::Pending<C>,
     host: &str,
     psk: Option<&str>,
-) -> Result<C::Response, Error> {
+    keep_alive: bool,
+) -> Result<Exchange<C::Response>, Error> {
     if host.is_empty()
         || host.len() > 64
         || !host
@@ -116,7 +178,10 @@ async fn exchange<C: api::SonyBraviaTvCommand, I: Read + Write>(
         return Err(Error::RequestTooLarge);
     }
     let headers = [
-        ("Connection", "close"),
+        (
+            "Connection",
+            if keep_alive { "keep-alive" } else { "close" },
+        ),
         ("Accept-Encoding", "identity"),
         ("X-Auth-PSK", psk.unwrap_or("")),
     ];
@@ -128,6 +193,11 @@ async fn exchange<C: api::SonyBraviaTvCommand, I: Read + Write>(
         .build();
     let mut request_buffer = [0; REQUEST_LIMIT];
     let mut header_buffer = [0; HEADER_LIMIT];
+    let mut status_prefix = [0; b"HTTP/1.1".len()];
+    let io = StatusPrefix {
+        io,
+        prefix: &mut status_prefix,
+    };
     let mut connection = HttpConnection::Plain(io).into_buffered(&mut request_buffer);
     let response = connection
         .send(request, &mut header_buffer)
@@ -142,6 +212,7 @@ async fn exchange<C: api::SonyBraviaTvCommand, I: Read + Write>(
     }
     let mut lengths = 0;
     let mut encodings = 0;
+    let mut close = false;
     for (name, value) in response.headers() {
         if name.eq_ignore_ascii_case("content-length") {
             lengths += 1;
@@ -155,6 +226,11 @@ async fn exchange<C: api::SonyBraviaTvCommand, I: Read + Write>(
         if name.eq_ignore_ascii_case("content-encoding") && !value.eq_ignore_ascii_case(b"identity")
         {
             return Err(Error::Malformed);
+        }
+        if name.eq_ignore_ascii_case("connection") {
+            close |= value
+                .split(|&byte| byte == b',')
+                .any(|token| token.trim_ascii().eq_ignore_ascii_case(b"close"));
         }
     }
     if lengths > 1 || encodings > 1 || (lengths != 0 && encodings != 0) {
@@ -179,7 +255,9 @@ async fn exchange<C: api::SonyBraviaTvCommand, I: Read + Write>(
             .await
             .map_err(header_error)?;
         if n == 0 {
-            if length.is_some_and(|length| used != length) {
+            if length.is_some_and(|length| used != length)
+                || matches!(&reader, BodyReader::Chunked(chunked) if !chunked.is_done())
+            {
                 return Err(Error::Truncated);
             }
             break;
@@ -189,7 +267,13 @@ async fn exchange<C: api::SonyBraviaTvCommand, I: Read + Write>(
             return Err(Error::BodyTooLarge);
         }
     }
-    Ok(pending.complete(status, &body[..used])?)
+    let result = pending.complete(status, &body[..used]).map_err(Error::from);
+    let reusable = keep_alive
+        && !close
+        && lengths + encodings == 1
+        && &status_prefix == b"HTTP/1.1"
+        && (result.is_ok() || matches!(result, Err(Error::Protocol(protocol::Error::Device(_)))));
+    Ok(Exchange { result, reusable })
 }
 
 #[cfg(test)]
@@ -253,6 +337,111 @@ mod tests {
         r.extend_from_slice(body);
         r
     }
+
+    #[test]
+    fn reuses_length_delimited_http11_stream_for_two_commands() {
+        let mut input = fixed(BODY);
+        input.extend(fixed(br#"{"id":2,"result":[{"status":"standby"}]}"#));
+        let mut io = Io {
+            input,
+            position: 0,
+            fragment: 1,
+            output: Vec::new(),
+        };
+        let mut client = Client::new();
+        for status in [
+            api::system::PowerStatus::Active,
+            api::system::PowerStatus::Standby,
+        ] {
+            let result = embassy_futures::block_on(client.execute_reusable(
+                api::system::GetPowerStatus,
+                &mut io,
+                "tv:80",
+                None,
+            ));
+            let exchange = result.unwrap();
+            assert_eq!(exchange.result.unwrap(), status);
+            assert!(exchange.reusable);
+        }
+        assert_eq!(io.position, io.input.len());
+        assert_eq!(
+            core::str::from_utf8(&io.output)
+                .unwrap()
+                .matches("Connection: keep-alive\r\n")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn reads_but_does_not_reuse_close_or_legacy_responses() {
+        for (version, framing) in [
+            (
+                "1.1",
+                std::format!(
+                    "Connection: keep-alive, ClOsE\r\nContent-Length: {}\r\n",
+                    BODY.len()
+                ),
+            ),
+            ("1.0", std::format!("Content-Length: {}\r\n", BODY.len())),
+            ("1.1", std::string::String::new()),
+        ] {
+            let mut input = std::format!("HTTP/{version} 200 OK\r\n{framing}\r\n").into_bytes();
+            input.extend_from_slice(BODY);
+            let mut io = Io {
+                input,
+                position: 0,
+                fragment: 7,
+                output: Vec::new(),
+            };
+
+            let result = embassy_futures::block_on(Client::new().execute_reusable(
+                api::system::GetPowerStatus,
+                &mut io,
+                "tv:80",
+                None,
+            ));
+            let exchange = result.unwrap();
+            assert_eq!(exchange.result.unwrap(), api::system::PowerStatus::Active);
+            assert!(!exchange.reusable);
+        }
+    }
+
+    #[test]
+    fn reuses_complete_chunked_device_error_but_rejects_truncation() {
+        let body = br#"{"id":1,"error":[7,"Illegal State"]}"#;
+        let mut input = std::format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n",
+            body.len() + 1,
+        )
+        .into_bytes();
+        input.extend_from_slice(body);
+        let mut io = Io {
+            input,
+            position: 0,
+            fragment: 7,
+            output: Vec::new(),
+        };
+        let execute = |io: &mut Io| {
+            embassy_futures::block_on(Client::new().execute_reusable(
+                api::system::GetPowerStatus,
+                io,
+                "tv:80",
+                None,
+            ))
+        };
+        assert!(matches!(execute(&mut io), Err(Error::Truncated)));
+
+        io.position = 0;
+        io.input.extend_from_slice(b" \r\n0\r\n\r\n");
+        let exchange = execute(&mut io).unwrap();
+        assert!(matches!(
+            exchange.result,
+            Err(Error::Protocol(protocol::Error::Device(_)))
+        ));
+        assert!(exchange.reusable);
+    }
+
     #[test]
     fn fixed_length_and_close_delimited_decode_full_envelopes() {
         assert_eq!(
