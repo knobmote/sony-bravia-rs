@@ -6,6 +6,10 @@
 
 #![no_std]
 
+extern crate alloc;
+
+use alloc::vec::Vec;
+
 use embedded_io_async::ErrorKind;
 use embedded_io_async::Read;
 use embedded_io_async::Write;
@@ -21,6 +25,7 @@ use sony_bravia_client as protocol;
 const REQUEST_LIMIT: usize = 512;
 const HEADER_LIMIT: usize = 1024;
 const BODY_LIMIT: usize = 2048;
+const APPLICATION_LIST_BODY_LIMIT: usize = 16 * 1024;
 
 /// An HTTP client for one display. Requests are made sequentially per client.
 #[derive(Debug, Default)]
@@ -46,7 +51,7 @@ impl Client {
     /// # Errors
     /// Returns an error if preparation, connection, transport, or response decoding
     /// fails. Request bodies are limited to 512 bytes, response headers to 1024
-    /// bytes, and response bodies to 2048 bytes.
+    /// bytes, and response bodies to 2048 bytes (16 KiB for the app catalog).
     pub async fn execute<C: api::SonyBraviaTvCommand, I: Read + Write>(
         &mut self,
         command: C,
@@ -99,6 +104,8 @@ pub enum Error {
     HeaderTooLarge,
     #[error("response body too large")]
     BodyTooLarge,
+    #[error("cannot allocate the app catalog response buffer")]
+    BodyAllocationFailed,
     #[error("malformed HTTP response")]
     Malformed,
     #[error("truncated HTTP response")]
@@ -237,11 +244,26 @@ async fn exchange<C: api::SonyBraviaTvCommand, I: Read + Write>(
         return Err(Error::Malformed);
     }
     let length = response.content_length;
-    if length.is_some_and(|length| length > BODY_LIMIT) {
+    let limit = match (C::SERVICE, C::METHOD, C::VERSION) {
+        ("appControl", "getApplicationList", "1.0") => APPLICATION_LIST_BODY_LIMIT,
+        _ => BODY_LIMIT,
+    };
+    if length.is_some_and(|length| length > limit) {
         return Err(Error::BodyTooLarge);
     }
     let mut reader = response.body().reader();
-    let mut body = [0; BODY_LIMIT + 1];
+    let capacity = length.unwrap_or(limit + 1);
+    let mut small_body = [0; BODY_LIMIT + 1];
+    let mut catalog_body = Vec::new();
+    let body = if capacity <= small_body.len() {
+        &mut small_body[..capacity]
+    } else {
+        catalog_body
+            .try_reserve_exact(capacity)
+            .map_err(|_| Error::BodyAllocationFailed)?;
+        catalog_body.resize(capacity, 0);
+        catalog_body.as_mut_slice()
+    };
     let mut used = 0;
     loop {
         if length == Some(used) {
@@ -263,7 +285,7 @@ async fn exchange<C: api::SonyBraviaTvCommand, I: Read + Write>(
             break;
         }
         used += n;
-        if used > BODY_LIMIT {
+        if used > limit {
             return Err(Error::BodyTooLarge);
         }
     }
@@ -518,6 +540,39 @@ mod tests {
             run(&fixed(&body), 64).unwrap(),
             api::system::PowerStatus::Active
         );
+    }
+
+    #[test]
+    fn larger_catalog_limit_does_not_apply_to_regular_commands() {
+        let app =
+            r#"{"title":"YouTube","uri":"app:youtube","icon":"http://tv/DIAL/icon/youtube.png"}"#;
+        let apps = [app; 31].join(",");
+        let body = std::format!(r#"{{"id":1,"result":[[{apps}]]}}"#);
+        assert!(body.len() > BODY_LIMIT);
+        for (body, expected) in [
+            (body.into_bytes(), Some(31)),
+            (vec![b' '; APPLICATION_LIST_BODY_LIMIT + 1], None),
+        ] {
+            let mut io = Io {
+                input: fixed(&body),
+                position: 0,
+                fragment: 13,
+                output: Vec::new(),
+            };
+            let result = embassy_futures::block_on(Client::new().execute_reusable(
+                api::app_control::GetApplicationList,
+                &mut io,
+                "tv:80",
+                None,
+            ));
+            if let Some(expected) = expected {
+                let reply = result.unwrap();
+                assert!(reply.reusable);
+                assert_eq!(reply.result.unwrap().len(), expected);
+            } else {
+                assert!(matches!(result, Err(Error::BodyTooLarge)));
+            }
+        }
     }
     #[test]
     fn redirects_are_not_followed_and_authentication_is_distinct() {
